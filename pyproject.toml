@@ -31,6 +31,8 @@ classifiers = [
 dependencies = [
     "playwright>=1.48",
     "httpx>=0.27",
+    "brotli>=1.1",          # 响应 content-encoding: br 的解码（httpx 需要它才解压）
+    "zstandard>=0.22",      # 响应 content-encoding: zstd 的解码
     "fastmcp>=2.0",
 ]
 

@@ -53,8 +53,17 @@ async def main():
             # ---- Step 14 (tool inventory) ----
             tools = await session.list_tools()
             names = {t.name for t in tools.tools}
-            check("14: 29 tools listed", len(tools.tools) == 29, f"got {len(tools.tools)}")
-            check("14: new tools present", {"ved_dom_tree", "ved_watch", "ved_console"} <= names)
+            expected = {
+                "ved_open", "ved_close", "ved_status", "ved_tabs", "ved_tab_switch", "ved_tab_close",
+                "ved_goto", "ved_fetch", "ved_dom_tree", "ved_dom_search", "ved_dom_locate",
+                "ved_console", "ved_cookies", "ved_screenshot", "ved_act",
+                "ved_apis", "ved_inspect", "ved_export", "ved_export_all", "ved_peek", "ved_request",
+                "ved_search", "ved_context", "ved_trace_value",
+                "ved_list_scripts", "ved_search_scripts", "ved_script_source",
+                "ved_watch", "ved_scan", "ved_chain",
+            }
+            check("14: tool inventory", names == expected,
+                  f"missing={sorted(expected - names)} extra={sorted(names - expected)}")
             check("14: ved_elements removed", "ved_elements" not in names)
 
             # ---- Step 1 ----
@@ -70,7 +79,7 @@ async def main():
             # ---- Step 3 (goto final return shape) ----
             out = await call(session, "ved_goto", url="https://www.bilibili.com")
             check("3: goto again", "bilibili" in out.lower(), out)
-            check("3: DOM Tree section", "=== DOM Tree ===" in out, out)
+            check("3: DOM Tree section", "=== DOM Tree (" in out, out)
             check("3: Captured Data section", "=== Captured Data" in out, out)
 
             # ---- Step 4 (dom tree) ----
@@ -79,7 +88,7 @@ async def main():
             check("4: dom_tree html/body", "html" in out and "body" in out, out)
 
             # ---- Step 5 (dom search / locate) ----
-            out = await call(session, "ved_dom_search", text="视频")
+            out = await call(session, "ved_dom_search", keyword="视频")
             check("5: dom_search hit", "视频" in out and ">" in out, out)
             out = await call(session, "ved_dom_locate", path="body")
             check("5: dom_locate body", "body" in out, out)
@@ -119,6 +128,15 @@ async def main():
             out = await call(session, "ved_trace_value", value="http")
             groups = sum(1 for g in ("源码", "网络", "渲染文本", "内嵌") if g in out)
             check("12: trace groups >=2", groups >= 2, out)
+
+            # ---- Step 15 (request echo / override / raw / cookie filter) ----
+            out = await call(session, "ved_request", index=1, headers='{"x-veddata-probe": "1"}')
+            check("15: actual request echoed", "=== Request (actual sent) ===" in out, out)
+            check("15: override header echoed", "x-veddata-probe: 1" in out and "[override]" in out, out)
+            out = await call(session, "ved_request", index=1, raw=True)
+            check("15: raw mode stated", "raw=true" in out and "Headers (" in out, out)
+            out = await call(session, "ved_cookies", filter="buvid")
+            check("15: cookie filter honoured", "filter=buvid" in out, out)
 
             # ---- Step 13 (tabs + close) ----
             out = await call(session, "ved_tabs")

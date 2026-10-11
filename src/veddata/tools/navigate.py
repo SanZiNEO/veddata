@@ -305,31 +305,60 @@ async def ved_tab_switch(tab: str) -> str:
     return f"{result}\n{state.prefix(tid)}"
 
 
+def _parse_tab_ids(tab: str, tabs: list | None) -> list[str]:
+    """把 ``tab="A,B"`` 与 ``tabs=["A","B"]`` 两种写法合并成一份 ID 列表。"""
+    ids: list[str] = []
+    if tab:
+        ids.extend(t.strip() for t in tab.split(",") if t.strip())
+    if tabs:
+        ids.extend(str(t).strip() for t in tabs if str(t).strip())
+    return ids
+
+
 @state.mcp.tool()
 @observation.guarded
-async def ved_tab_close(tab: str = "") -> str:
+async def ved_tab_close(tab: str = "", tabs: list | None = None) -> str:
     """Close browser tab(s) by CDP short ID and prune their API records.
 
-    Supports comma-separated IDs for batch close (e.g. "C724404D,5FD84E84").
-    Empty = close current tab.
+    两种写法等价：``tab="C724404D,5FD84E84"``（逗号分隔）或 ``tabs=["C724404D","5FD84E84"]``。
+    都不给 = 关闭当前标签。**最后一个标签不会被关掉** —— 全关会让会话没有可用页面
+    （要结束会话请用 ved_close）。
 
     Args:
-        tab: CDP short ID(s), comma-separated. Empty = current tab.
+        tab: CDP short ID(s), comma-separated.
+        tabs: CDP short ID 列表（与 tab 合并处理）。
 
     Returns:
-        Status message.
+        每个标签的关闭结果 + 一行数量小结。
     """
     if not state._browser:
         return "No browser session."
 
-    tab_ids_to_close = [t.strip() for t in tab.split(",") if t.strip()] if tab else [state._browser.current_tab_id()]
-    pool = state.get_pool()
-    results = []
+    requested = _parse_tab_ids(tab, tabs)
+    if not requested:
+        requested = [state._browser.current_tab_id()]
 
-    for short_id in tab_ids_to_close:
-        tid = state._browser.resolve_tab_id(short_id) or short_id
-        result = await state._browser.close_tab(short_id)
-        results.append(f"{result}")
+    open_ids = state._browser.tab_ids()
+    pool = state.get_pool()
+    results: list[str] = []
+    closed = 0
+    handled: set[str] = set()
+    unknown: list[str] = []
+    protected: list[str] = []
+
+    for short_id in requested:
+        tid = state._browser.resolve_tab_id(short_id)
+        if tid is None:
+            unknown.append(short_id)
+            continue
+        if tid in handled:
+            continue
+        handled.add(tid)
+        if len(open_ids) - closed <= 1:
+            protected.append(tid[:8])
+            continue
+        results.append(await state._browser.close_tab(tid))
+        closed += 1
         gate.reset(tid)
         if pool:
             pool.prune(tid)
@@ -338,7 +367,14 @@ async def ved_tab_close(tab: str = "") -> str:
         state._watches.pop(tid, None)
 
     observation.observe()            # 我们自己关的，关完立刻重新建档
-    return "\n".join(results) if len(results) > 1 else results[0]
+
+    lines = list(results)
+    for short_id in unknown:
+        lines.append(f"Tab {short_id} not found.")
+    if protected:
+        lines.append(f"未关闭 {', '.join(protected)}：这是最后一个标签，关掉后会话将没有可用页面。")
+    lines.append(f"(关闭 {closed} 个，剩余 {len(open_ids) - closed} 个标签)")
+    return "\n".join(lines)
 
 
 @state.mcp.tool()

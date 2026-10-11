@@ -135,22 +135,24 @@ def require(tool: str) -> None:
         )
 
 
-def remediate(error: Exception) -> str:
+def remediate(error: Exception, force_capable: bool = False) -> str:
     """把策略拒绝**陈述成事实**（不给建议动作 —— 下一步交给 AI 自己判断）。
 
-    只说三件事：哪个工具没执行、为什么（哪次观测之后变了什么）、账本当前状态。
+    只说三件事：哪个工具没执行、为什么（哪次观测之后变了什么）、账本当前状态；
+    该工具声明了 ``force`` 参数时，再补一句它自身的能力说明。
     """
     code = getattr(error, "code", "")
     tool = getattr(error, "tool", "this tool")
+    force_note = "；本工具支持 force=true：跳过该检查，先重新建档再执行" if force_capable else ""
     if code == STATE_NOT_OBSERVED:
         return (f"{tool}: 未执行 —— 浏览器状态从未被观测过"
                 f"（browser state: epoch={_ledger.epoch}, observed=none；"
-                f"本 epoch 上 ved_status() / ved_tabs() 均未被调用）")
+                f"本 epoch 上 ved_status() / ved_tabs() 均未被调用{force_note}）")
     if code == STATE_STALE:
         reasons = "; ".join(getattr(error, "reasons", []) or []) or "unknown"
         return (f"{tool}: 未执行 —— 浏览器状态在上次观测之后发生变化（{reasons}）"
                 f"（browser state: epoch={_ledger.epoch}, observed={_ledger.observed_epoch}；"
-                f"变化之后 ved_status() 未被调用过）")
+                f"变化之后 ved_status() 未被调用过{force_note}）")
     return str(error)
 
 
@@ -162,6 +164,9 @@ def stamp() -> float:
 def guarded(fn):
     """工具装饰器：**依赖活状态**的工具先过准入检查，被拦时返回恢复文案（不抛异常）。
 
+    工具若声明了 ``force`` 参数并传 true，则跳过检查并先重新建档再执行
+    （见 :func:`require` 与 :func:`remediate` 的说明）。
+
     用法（注意放在 ``state.mcp.tool()`` **里面**）::
 
         @state.mcp.tool()
@@ -169,13 +174,19 @@ def guarded(fn):
         async def ved_act(...): ...
     """
     import functools
+    import inspect
+
+    force_capable = "force" in inspect.signature(fn).parameters
 
     @functools.wraps(fn)
     async def wrapper(*args, **kwargs):
+        if kwargs.get("force"):
+            observe()               # force：先重新建档，再执行本次动作
+            return await fn(*args, **kwargs)
         try:
             require(fn.__name__)
         except StatePolicyError as exc:
-            return remediate(exc)
+            return remediate(exc, force_capable)
         return await fn(*args, **kwargs)
 
     return wrapper

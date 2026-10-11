@@ -1,6 +1,7 @@
 """Act tools — page interaction: input/scroll/click/select chain, login."""
 
 import asyncio
+import difflib
 
 from veddata import gate, observation, state
 
@@ -10,21 +11,27 @@ def _is_selector(target: str) -> bool:
     return target.startswith(("css=", "xpath=")) or target.startswith("//")
 
 
-async def _find_locator(page, text, kinds):
-    """按 locator 找一个可点击的元素。
+async def _usable(locator) -> bool:
+    """locator 是否"存在且可见" —— 只用查询，不触发任何动作。"""
+    try:
+        if await locator.count() == 0:
+            return False
+        return await locator.is_visible()
+    except Exception:
+        return False
+
+
+async def _resolve_locator(page, text, kinds):
+    """按 locator 找一个可点击的元素 —— **只解析，不点击**（探测不产生副作用）。
 
     顺序：**选择器**（``target="css=a[href*='/download/']"`` 或 ``target="//a[...]"``）
     → placeholder（input）→ role（button/link）→ has_text 兜底。
     选择器命中就用它（精确），否则退回文本匹配。
-    返回第一个能成功点击（timeout 3s）的 locator，找不到返回 None。
+    返回第一个"存在且可见"的 locator，找不到返回 None。
     """
     if _is_selector(text):
-        try:
-            locator = page.locator(text).first
-            await locator.click(timeout=3000)
-            return locator
-        except Exception:
-            return None
+        locator = page.locator(text).first
+        return locator if await _usable(locator) else None
 
     candidates = []
     if kinds in ("input,textarea",):
@@ -40,19 +47,58 @@ async def _find_locator(page, text, kinds):
     candidates.append(page.locator(selector).filter(has_text=text).first)
 
     for locator in candidates:
-        try:
-            await locator.click(timeout=3000)
+        if await _usable(locator):
             return locator
-        except Exception:
-            continue
     return None
 
 
+async def _not_found(page, verb: str, target: str) -> str:
+    """未命中时陈述事实：目标是否存在于 DOM、最接近的可见文本是什么。
+
+    这样调用方不用再去翻 DOM 树猜是哪个字写错了。
+    """
+    try:
+        data = await page.evaluate(
+            """(needle) => {
+              const all = document.querySelectorAll('a,button,span,div,li,input,textarea,select');
+              let exists = false;
+              const texts = [];
+              const seen = new Set();
+              for (const el of all) {
+                const t = (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')
+                  ? (el.getAttribute('placeholder') || '')
+                  : (el.innerText || '').trim();
+                if (!t) continue;
+                if (t.includes(needle)) exists = true;
+                if (el.offsetParent === null || t.length > 40 || seen.has(t)) continue;
+                seen.add(t);
+                texts.push(t);
+                if (texts.length > 400) break;
+              }
+              return { exists: exists, texts: texts };
+            }""",
+            target,
+        )
+    except Exception:
+        data = {}
+
+    parts = [f"{verb} '{target}' not found."]
+    if (data or {}).get("exists"):
+        parts.append("该文本存在于 DOM，但没有可见可点的匹配元素。")
+    close = difflib.get_close_matches(target, (data or {}).get("texts") or [], n=5, cutoff=0.3)
+    if close:
+        parts.append(f"最接近的可见文本: {close}")
+    return " ".join(parts)
+
+
 async def _do_input(page, value, target):
-    locator = await _find_locator(page, target, "input,textarea")
+    locator = await _resolve_locator(page, target, "input,textarea")
     if locator is None:
-        return f"Input '{target}' not found"
-    await locator.fill(value)
+        return await _not_found(page, "Input", target)
+    try:
+        await locator.fill(value)
+    except Exception as e:
+        return f"Input '{target}' failed: {e}"
     await page.keyboard.press("Enter")
     return f"Input '{value}' into '{target}'"
 
@@ -79,20 +125,34 @@ async def _do_scroll(page, value):
 
 
 async def _do_click(page, target):
-    locator = await _find_locator(page, target, "a,button,span")
+    locator = await _resolve_locator(page, target, "a,button,span")
     if locator is None:
-        return f"Click '{target}' not found"
+        return await _not_found(page, "Click", target)
+    try:
+        await locator.click(timeout=3000)
+    except Exception as e:
+        # 点击可能已经派发出去（例如随后的导航把执行上下文销毁了）——
+        # 如实报错误原文，不要笼统说成"未命中"
+        return f"Click '{target}' failed: {e}"
     return f"Clicked '{target}'"
 
 
 async def _do_select(page, value, target):
-    locator = await _find_locator(page, target, "a,button,div")
+    locator = await _resolve_locator(page, target, "a,button,div")
     if locator is None:
-        return f"Select trigger '{target}' not found"
+        return await _not_found(page, "Select trigger", target)
+    try:
+        await locator.click(timeout=3000)
+    except Exception as e:
+        return f"Select trigger '{target}' failed: {e}"
     await asyncio.sleep(0.3)
-    opt = await _find_locator(page, value, "a,li,span,option")
+    opt = await _resolve_locator(page, value, "a,li,span,option")
     if opt is None:
-        return f"Option '{value}' not found"
+        return await _not_found(page, "Option", value)
+    try:
+        await opt.click(timeout=3000)
+    except Exception as e:
+        return f"Option '{value}' failed: {e}"
     return f"Selected '{value}' in '{target}'"
 
 
@@ -139,6 +199,7 @@ async def ved_act(
     value: str | None = None,
     target: str | None = None,
     actions: list | None = None,
+    force: bool = False,
 ) -> str:
     """Execute actions on the page: input, scroll, click, or select.
 
@@ -157,12 +218,15 @@ async def ved_act(
        ])
 
     Each step reports new API method + path inline so AI sees them immediately.
+    未命中时给出最接近的可见文本；点击失败时给出错误原文（不再一律说成 not found）。
 
     Args:
         action: "input", "scroll", "click", or "select" (single mode).
         value: Text input or scroll target (bottom/top/down/up/px).
         target: Visible text of the target element.
         actions: List of action dicts for chain mode.
+        force: true 时跳过"状态已变化"的准入检查 —— 先重新建档，再执行本次动作。
+            页面自行跳转（SPA 路由变化）后不必再手动调 ved_status。
 
     Returns:
         Status with new API counts and paths per step.

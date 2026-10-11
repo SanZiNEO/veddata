@@ -2,6 +2,7 @@
 
 import asyncio
 import json as _json
+import re
 import time
 
 from veddata import limits, observation, paths, state, watch_policy
@@ -390,26 +391,35 @@ async def ved_request(
     body: str = "",
     headers: str = "",
     tab: str = "",
+    raw: bool = False,
 ) -> str:
     """Send a test HTTP request — replay from captured API or fully custom.
 
-    Two modes:
-    1. Replay: index=3, params='{"page":2}' — uses API #3's URL/method/headers.
-    2. Manual: url="...", method="POST", body="..." — fully custom.
+    Three modes:
+    1. Replay: index=3, params='{"page":2}' — 用 API #3 的 URL/method/headers 作底，
+       params/headers 在其上**覆盖或删除**。
+    2. Manual: url="...", method="POST", body="..." — fully custom。
+    3. Raw: index=3, raw=true, headers='{"cookie":"sessionid=..."}' — 原样发出：
+       不继承捕获记录的头/参数/body，不注入 cookie 与 XSRF，只发你给的东西。
 
-    Cookies are auto-synced from the current browser tab.
+    覆盖语义：``params`` / ``headers`` 里 **值为 null 表示删掉该键**，其余为设置/覆盖。
+    非 raw 模式下 cookie 默认由浏览器实时同步；你显式给的 ``cookie`` 头优先于它。
+
+    返回里会回显**实际发出的请求**（方法、最终 URL、请求头及每个头的来源、参数），
+    以及被删除 / 未发送的键 —— 用它可以判断"哪些东西是必需的"。
 
     Args:
         index: API record number to replay (0 = manual mode).
         url: Request URL (manual mode).
         method: HTTP method (default "GET").
-        params: JSON string of query parameters.
+        params: JSON string of query parameters; ``null`` 值删除该键。
         body: JSON string of request body.
-        headers: JSON string of extra headers.
+        headers: JSON string of extra headers; ``null`` 值删除该键。
         tab: CDP short ID for cookie sync (empty = current active tab).
+        raw: 原样发出（见模式 3）。
 
     Returns:
-        Formatted response with status, time, headers, and body.
+        Formatted response with status, time, response headers, and body.
     """
     tab_id = state._browser.current_tab_id() if state._browser else ""
     if tab:
@@ -426,6 +436,7 @@ async def ved_request(
             override_body=body,
             override_headers=headers,
             tab_id=tab_id,
+            raw=raw,
         )
     elif url:
         result = await exec_request(
@@ -434,6 +445,7 @@ async def ved_request(
             override_body=body,
             override_headers=headers,
             tab_id=tab_id,
+            raw=raw,
         )
     else:
         return "Provide index (replay) or url (manual)."
@@ -671,6 +683,70 @@ async def ved_list_scripts(
     return f"{state.prefix(tab_id)}\n" + "\n".join(page) + f"\n{footer}"
 
 
+def _path_segments(query: str) -> list[str]:
+    """把接口路径拆成可用于反查的片段（去协议/域名/短片段），保序去重。"""
+    cleaned = query.split("?")[0]
+    segments: list[str] = []
+    for part in re.split(r"[/\\.:\s]+", cleaned):
+        if len(part) >= 3 and not part.isdigit() and part not in segments:
+            segments.append(part)
+    return segments
+
+
+def _related_endpoints(needles: list[str], tab_id: str, limit: int = 12) -> list[tuple[str, str, int]]:
+    """已捕获请求里含这些片段的接口（路径前缀聚类的粗版），按出现次数排序。"""
+    pool = state.get_pool()
+    if pool is None or not needles:
+        return []
+    tally: dict[tuple[str, str], int] = {}
+    for rec in pool.get_by_tab(tab_id):
+        path = rec.get("path", "")
+        if not path or not any(n in path for n in needles):
+            continue
+        key = (rec.get("method", ""), path)
+        tally[key] = tally.get(key, 0) + int(rec.get("count", 1))
+    ordered = sorted(tally.items(), key=lambda kv: (-kv[1], kv[0][1]))
+    return [(method, path, count) for (method, path), count in ordered[:limit]]
+
+
+def _script_search_fallback(tab_id: str, registry, query: str) -> str:
+    """零命中时的反查：按路径片段再搜脚本，并列出已捕获的相关接口。
+
+    接口字符串常是拼接出来的（完整 URL 在源码里搜不到），片段反查才命中。
+    """
+    segments = _path_segments(query)
+    lines = [state.prefix(tab_id), f"No matches for '{query}'."]
+
+    if segments:
+        lines.append("")
+        lines.append("按路径片段再搜脚本：")
+        found_any = False
+        for seg in segments[:6]:
+            groups = registry.search(seg)
+            if not groups:
+                continue
+            found_any = True
+            total = sum(len(g["matches"]) for g in groups)
+            lines.append(f"  '{seg}' → {total} 处 / {len(groups)} 个文件")
+            for g in groups[:3]:
+                m = g["matches"][0]
+                lines.append(f"    行 {m['line']}: {limits.clip_line(m['text'], 160)}")
+                lines.append(f"      {g['url']}")
+        if not found_any:
+            lines.append("  (这些片段也没搜到)")
+
+    related = _related_endpoints(segments or [query], tab_id)
+    if related:
+        lines.append("")
+        lines.append("已捕获请求里含这些片段的接口：")
+        for method, path, count in related:
+            lines.append(f"  {method.ljust(6)} {path}  (x{count})")
+
+    if not segments:
+        lines.append("(查询里没有可拆的路径片段；换个单关键词试试，如 dashboard / work_list)")
+    return limits.truncate_text("\n".join(lines))
+
+
 @state.mcp.tool()
 @observation.guarded
 async def ved_search_scripts(
@@ -683,6 +759,9 @@ async def ved_search_scripts(
 
     结果按文件分组，显示每个文件的匹配行数（有上限，见 limit / per_file）。
     支持正则（query 以 / 开头和结尾时）。
+
+    **零命中时会自动反查**：把 query 按路径片段拆开再搜一遍脚本，并列出已捕获请求里
+    含这些片段的接口 —— 接口 URL 常是拼接出来的，整串在源码里搜不到。
 
     Args:
         query: 搜索字符串，或 /regex/ 形式。
@@ -707,7 +786,7 @@ async def ved_search_scripts(
     pattern = query[1:-1] if regex else query
     groups = registry.search(pattern, regex=regex)
     if not groups:
-        return f"{state.prefix(tab_id)}\nNo matches for '{query}'."
+        return _script_search_fallback(tab_id, registry, query)
     file_cap = limits.clamp(limit, low=1, high=50, default=5)
     line_cap = limits.clamp(per_file, low=1, high=50, default=5)
     shown = groups[:file_cap]

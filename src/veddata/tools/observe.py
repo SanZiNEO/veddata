@@ -275,13 +275,27 @@ def _walk(node, prefix, connector, level, depth, lines):
         _walk(child, child_prefix, c, level + 1, depth, lines)
 
 
+def _select_cookies(cookies: list[dict], spec: str) -> tuple[list[dict], list[str]]:
+    """按逗号分隔的名字片段筛 cookie，返回 ``(命中列表, 片段列表)``。
+
+    spec 为空 → 原样返回（片段列表为空）。匹配是大小写不敏感的子串。
+    """
+    tokens = [t.strip().lower() for t in spec.split(",") if t.strip()]
+    if not tokens:
+        return list(cookies), []
+    picked = [c for c in cookies if any(t in c.get("name", "").lower() for t in tokens)]
+    return picked, tokens
+
+
 @state.mcp.tool()
-async def ved_cookies(all_domains: bool = False, all_info: bool = False, tab: str = "") -> str:
+async def ved_cookies(all_domains: bool = False, all_info: bool = False, filter: str = "", tab: str = "") -> str:
     """View cookies for the current page.
 
     Args:
         all_domains: False = current domain only, True = all domains.
         all_info: False = name/value/domain only, True = include path/httpOnly/secure/expires.
+        filter: 逗号分隔的名字片段（大小写不敏感子串），如 "sessionid,sid_tt,ttwid"。
+            命中时**不裁剪 cookie 值** —— 用来取完整的登录票据。
         tab: CDP short ID (empty = current active tab).
 
     Returns:
@@ -303,8 +317,12 @@ async def ved_cookies(all_domains: bool = False, all_info: bool = False, tab: st
     except Exception as e:
         return f"Failed to get cookies: {e}"
 
+    matched_total = len(cookies)
+    cookies, tokens = _select_cookies(cookies, filter)
+
     if not cookies:
-        return f"{state.prefix(tab_id)}\nNo cookies found."
+        scope = f"（filter={filter}，从 {matched_total} 个里筛）" if tokens else ""
+        return f"{state.prefix(tab_id)}\nNo cookies found{scope}."
 
     lines = [state.prefix(tab_id)]
     if all_info:
@@ -329,12 +347,22 @@ async def ved_cookies(all_domains: bool = False, all_info: bool = False, tab: st
         lines.append(f"Cookies ({len(cookies)}, current domain):")
         for c in cookies:
             name = c.get("name", "")
-            value = limits.clip(c.get("value", ""))
+            raw_value = c.get("value", "")
+            value = raw_value if tokens else limits.clip(raw_value)
             domain = c.get("domain", "")
             lines.append(f"  {name:<20} = {value} ({domain})")
-        lines.append(f"(值超过 {limits.VALUE_CHARS} 字符会截断；要全量传 all_info=true)")
+        if tokens:
+            lines.append(f"(filter={filter}：命中 {len(cookies)} / {matched_total} 个，值未裁剪)")
+        else:
+            lines.append(
+                f"(值超过 {limits.VALUE_CHARS} 字符会截断；"
+                f"传 filter='sessionid,sid_tt' 取指定的几个完整值，或 all_info=true)"
+            )
 
-    return limits.truncate_text("\n".join(lines))
+    return limits.truncate_text(
+        "\n".join(lines),
+        hint="用 filter='name1,name2' 只要几个（命中时值不裁剪）",
+    )
 
 
 @state.mcp.tool()

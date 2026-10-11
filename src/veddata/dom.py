@@ -10,17 +10,27 @@ from dataclasses import dataclass, field
 
 
 # 递归遍历 DOM 生成可序列化快照。节点数上限 2000，超出截断。
+# 纯图标 / 非内容子树（svg sprite 的 symbol/defs/use、路径图形、style/script 等）
+# 直接跳过且不计数 —— 否则几百个图标定义会把真实节点挤出上限。
 SNAPSHOT_JS = """
 () => {
   const MAX_NODES = 2000;
   let count = 0;
   let truncated = false;
+  let skipped = 0;
   const ATTR_KEYS = ['href', 'src', 'placeholder', 'aria-label', 'title', 'name', 'type', 'value', 'role'];
+  const SKIP_TAGS = new Set([
+    'symbol', 'defs', 'use', 'g', 'path', 'circle', 'ellipse', 'rect', 'line',
+    'polyline', 'polygon', 'clippath', 'lineargradient', 'radialgradient',
+    'filter', 'mask', 'pattern', 'desc', 'metadata',
+    'style', 'script', 'noscript', 'template', 'link', 'meta'
+  ]);
   function walk(el, depth) {
     if (depth > 24) return null;
+    const tag = el.tagName ? el.tagName.toLowerCase() : '';
+    if (SKIP_TAGS.has(tag)) { skipped++; return null; }
     if (count >= MAX_NODES) { truncated = true; return null; }
     count++;
-    const tag = el.tagName ? el.tagName.toLowerCase() : '';
     const node = {
       tag: tag,
       id: el.id || '',
@@ -52,7 +62,7 @@ SNAPSHOT_JS = """
     return node;
   }
   const root = walk(document.documentElement, 0);
-  return { root: root, truncated: truncated };
+  return { root: root, truncated: truncated, skipped: skipped };
 }
 """
 
@@ -106,6 +116,7 @@ class DOMTree:
         self.captured_at = time.time()
         self.page_url = page_url
         self.truncated = False
+        self.skipped = 0
 
     # ---- 折叠（连续同类兄弟合并；无信息量节点删除） ----
 
@@ -260,6 +271,8 @@ class DOMTree:
         self._format_node(self.root, "", "", 0, depth, lines)
         if self.truncated:
             lines.append("... (truncated)")
+        if self.skipped:
+            lines.append(f"... (已跳过 {self.skipped} 个纯图标/非内容节点：svg symbol/defs/use、path、style 等)")
         return "\n".join(lines)
 
     def _format_node(self, node: DOMNode, prefix: str, connector: str, level: int, depth: int, lines: list[str]):
@@ -293,6 +306,7 @@ async def snapshot_tree(page) -> DOMTree:
         page_url = ""
     tree = DOMTree(_from_dict(root_dict), "", page_url)
     tree.truncated = bool((data or {}).get("truncated"))
+    tree.skipped = int((data or {}).get("skipped") or 0)
     tree.collapse()
     tree.prune_empty()
     return tree

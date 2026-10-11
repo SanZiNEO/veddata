@@ -200,6 +200,10 @@ class BrowserSession:
     def current_tab_id(self) -> str:
         return self._current_tab or ""
 
+    def tab_ids(self) -> list[str]:
+        """当前打开的标签页 ID 列表（完整 CDP targetId）。"""
+        return list(self._pages)
+
     def get_tab_url(self, tab_id_str: str) -> str:
         tid = self.resolve_tab_id(tab_id_str)
         page = self._pages.get(tid) if tid else None

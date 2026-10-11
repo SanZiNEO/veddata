@@ -45,3 +45,22 @@ def test_gated_tool_reports_what_changed():
     observation.mark_dirty("页面跳转 → https://x/verify")
     refused = asyncio.run(ved_dom_tree())
     assert "页面跳转" in refused and "ved_status()" in refused
+
+
+def test_force_skips_stale_check_and_reobserves():
+    """⑧：页面自跳后不必先手动 ved_status —— force=true 先重新建档再执行。"""
+    import veddata.server                                                            # noqa: F401
+    from veddata import state
+    from veddata.tools.act import ved_act
+
+    state._browser = None
+    observation.observe()
+    observation.mark_dirty("页面跳转 → https://x/next")
+
+    blocked = asyncio.run(ved_act(action="scroll", value="bottom"))
+    assert "未执行" in blocked
+    assert "force=true" in blocked, "拒绝文案要说明本工具有这个开关"
+
+    out = asyncio.run(ved_act(action="scroll", value="bottom", force=True))
+    assert "未执行" not in out
+    assert not observation.ledger().stale, "force 必须先重新建档"

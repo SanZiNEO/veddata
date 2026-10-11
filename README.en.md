@@ -93,32 +93,32 @@ Client configuration (standard input/output):
 
 - **ved_open** — start a session (launch a plain Chrome and attach over the debugging protocol)
 - **ved_status** — current page facts, tab list, captured record count, observation state
-- **ved_tabs**, **ved_tab_switch**, **ved_tab_close** — list, switch, close tabs
+- **ved_tabs**, **ved_tab_switch**, **ved_tab_close** — list, switch, close tabs; closing accepts `tab="A,B"` or `tabs=["A","B"]`, and **never closes the last tab**
 - **ved_close** — close the browser and clear captured data
 
 ### Navigation and reading
 
 - **ved_goto** — navigate; returns document structure, data-source preview and page facts
 - **ved_fetch** — read the current page text (paged)
-- **ved_dom_tree**, **ved_dom_search**, **ved_dom_locate** — tree snapshot, keyword, path
+- **ved_dom_tree**, **ved_dom_search**, **ved_dom_locate** — tree snapshot, keyword, path; the snapshot skips svg sprites / icon-only subtrees (`<symbol>`, `<defs>`, `<path>`, …)
 - **ved_console** — run JS or read console messages
-- **ved_cookies**, **ved_screenshot** — cookies and screenshot to disk
+- **ved_cookies**, **ved_screenshot** — cookies and screenshot to disk; `filter="sessionid,sid_tt"` returns just those (values are not clipped when the filter matches, so you get full tickets)
 
 ### Interaction
 
-- **ved_act** — `input`, `click`, `select`, `scroll`; single step or chained; `target` accepts visible text, `css=` or `//`
+- **ved_act** — `input`, `click`, `select`, `scroll`; single step or chained; `target` accepts visible text, `css=` or `//`; resolution only queries (probing has no side effects) and a miss lists the nearest visible texts; after a self-navigation, `force=true` saves the manual `ved_status`
 
 ### Data sources
 
 - **ved_apis**, **ved_inspect** — capture list and single record detail (request headers, response body, field structure)
 - **ved_export**, **ved_export_all** — write captures to disk (raw or compact)
 - **ved_peek** — open a URL and return its data sources
-- **ved_request** — replay a captured endpoint or send a custom request (cookies synced)
+- **ved_request** — replay a captured endpoint or send a custom request. A `null` value in `params` / `headers` **deletes** that key; cookies are synced from the browser by default (an explicit `cookie` header wins); `raw=true` is "send as-is" — nothing inherited from the captured record, no cookie or XSRF injection, only what you pass. The reply echoes **the request that was actually sent** (final URL, each header's origin, keys deleted / not sent), which is what you need to tell "what is actually required"
 - **ved_search**, **ved_context**, **ved_trace_value** — search and trace across network, embedded data, scripts and globals
 
 ### Scripts
 
-- **ved_list_scripts**, **ved_search_scripts**, **ved_script_source** — list, search, source
+- **ved_list_scripts**, **ved_search_scripts**, **ved_script_source** — list, search, source; on zero hits the search falls back to path segments and lists captured endpoints containing them
 
 ### Watch points
 

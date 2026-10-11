@@ -93,32 +93,32 @@ uv pip install -e ".[dev]"
 
 - **ved_open** — 启动会话（自行启动一个普通 Chrome 并通过调试协议接管）
 - **ved_status** — 当前页面事实、标签页清单、已捕获条数、状态账本
-- **ved_tabs**、**ved_tab_switch**、**ved_tab_close** — 标签页清单、切换、关闭
+- **ved_tabs**、**ved_tab_switch**、**ved_tab_close** — 标签页清单、切换、关闭；关闭支持 `tab="A,B"` 或 `tabs=["A","B"]`，**最后一个标签不会被关掉**
 - **ved_close** — 关闭浏览器并清空捕获数据
 
 ### 导航与读取
 
 - **ved_goto** — 导航，返回文档结构、数据源预览与页面事实
 - **ved_fetch** — 取当前页正文（分页）
-- **ved_dom_tree**、**ved_dom_search**、**ved_dom_locate** — 树快照、关键词、路径
+- **ved_dom_tree**、**ved_dom_search**、**ved_dom_locate** — 树快照、关键词、路径；快照默认跳过 svg sprite / 纯图标子树（`<symbol>`、`<defs>`、`<path>` 等）
 - **ved_console** — 执行 JS 或读取控制台消息
-- **ved_cookies**、**ved_screenshot** — cookie 与截图落盘
+- **ved_cookies**、**ved_screenshot** — cookie 与截图落盘；`filter="sessionid,sid_tt"` 只取指定的几个（命中时值不裁剪，用来取完整票据）
 
 ### 交互
 
-- **ved_act** — `input`、`click`、`select`、`scroll`；可单步或链式；`target` 支持可见文本、`css=` 或 `//`
+- **ved_act** — `input`、`click`、`select`、`scroll`；可单步或链式；`target` 支持可见文本、`css=` 或 `//`；定位只查询不点击（探测不产生副作用），未命中会给出最接近的可见文本；页面自跳后用 `force=true` 免去手动 `ved_status`
 
 ### 数据源
 
 - **ved_apis**、**ved_inspect** — 捕获清单与单条详情（请求头、响应体、字段结构）
 - **ved_export**、**ved_export_all** — 导出到磁盘（原始或精简）
 - **ved_peek** — 打开网址并直接返回数据源清单
-- **ved_request** — 重放已捕获的接口或发送自定义请求（自动带上 cookie）
+- **ved_request** — 重放已捕获的接口或发送自定义请求。`params` / `headers` 里传 `null` 表示**删除**该键；默认从浏览器同步 cookie（你显式给的 `cookie` 头优先）；`raw=true` 是「原样发出」——不继承捕获记录的头/参数、不注入 cookie 与 XSRF，只发你给的东西。返回里回显**实际发出的请求**（最终 URL、每个请求头的来源、被删除 / 未发送的键），据此判断「哪些东西是必需的」
 - **ved_search**、**ved_context**、**ved_trace_value** — 跨网络、内嵌、脚本、全局变量的搜索与追踪
 
 ### 脚本
 
-- **ved_list_scripts**、**ved_search_scripts**、**ved_script_source** — 清单、搜索、源码
+- **ved_list_scripts**、**ved_search_scripts**、**ved_script_source** — 清单、搜索、源码；搜索零命中时按路径片段反查脚本，并列出已捕获请求里含这些片段的相关接口
 
 ### 监测点
 
