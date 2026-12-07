@@ -6,6 +6,7 @@ from veddata import gate, limits, observation, state
 from veddata.browser import BrowserSession
 from veddata.network_monitor import NetworkMonitor
 from veddata.dom import snapshot_tree
+from veddata.tool_report import ToolReport
 
 
 @state.mcp.tool()
@@ -146,7 +147,7 @@ async def ved_goto(url: str, new_tab: bool = False, depth: int = limits.TREE_DEP
         DOM tree（按 depth 限深）+ captured data preview + actions。完整数据留在服务端，随时再取。
     """
     if not state._browser:
-        return "Error: no browser session."
+        return ToolReport("Error: no browser session.", ok=False)
 
     pool = state.get_pool()
     if not pool:
@@ -161,7 +162,7 @@ async def ved_goto(url: str, new_tab: bool = False, depth: int = limits.TREE_DEP
     else:
         page = await browser.get_current_page()
         if page is None:
-            return "Error: no page available."
+            return ToolReport("Error: no page available.", ok=False)
 
     tab_id = browser.current_tab_id()
     pool.reset_trigger()
@@ -173,7 +174,7 @@ async def ved_goto(url: str, new_tab: bool = False, depth: int = limits.TREE_DEP
             # 响应是文件而不是文档：这不是失败，是"下载开始了"——照实说
             return (f"{state.prefix(tab_id)}\n"
                     f"download started（响应是文件，不是文档；页面未变）")
-        return f"Failed to navigate: {e}"
+        return ToolReport(f"Failed to navigate: {e}", ok=False)
 
     try:
         await page.wait_for_load_state("domcontentloaded")
@@ -295,11 +296,11 @@ async def ved_tab_switch(tab: str) -> str:
         Status with the new tab's URL.
     """
     if not state._browser:
-        return "No browser session."
+        return ToolReport("No browser session.", ok=False)
 
     result = await state._browser.switch_tab(tab)
     if "not found" in result:
-        return result
+        return ToolReport(result, ok=False)
     tid = state._browser.current_tab_id()
     observation.observe()            # 我们自己切过去的，AI 知道现在在哪
     return f"{result}\n{state.prefix(tid)}"

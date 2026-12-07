@@ -14,6 +14,7 @@ import json
 import pytest
 
 from veddata import downloads
+from veddata.tool_report import ToolReport
 
 
 @pytest.fixture(autouse=True)
@@ -87,6 +88,14 @@ def test_append_facts_keeps_original_output():
     text = downloads.append_facts("clicked 'Download'")
     assert text.startswith("clicked 'Download'")
     assert "download: a.svg" in text
+
+
+def test_append_facts_keeps_an_action_failure():
+    _begin()
+    _progress()
+    report = downloads.append_facts(ToolReport("page facts", detail="Click failed", ok=False))
+    assert "download: a.svg" in report
+    assert report.detail == "Click failed" and not report.ok
 
 
 def test_download_dir_reads_profile_preferences(tmp_path):

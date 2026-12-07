@@ -25,6 +25,8 @@ import os
 import sys
 from pathlib import Path
 
+from veddata.tool_report import ToolReport
+
 MAX_QUEUE = 10
 
 _queue: list[dict] = []          # 结束态（completed / canceled），等下一次调用取走
@@ -132,7 +134,8 @@ def append_facts(result, separator: str = "\n"):
     lines = take_lines()
     if not lines:
         return result
-    return f"{result}{separator}{separator.join(lines)}"
+    text = f"{result}{separator}{separator.join(lines)}"
+    return result.with_text(text) if isinstance(result, ToolReport) else text
 
 
 # ---------------- CDP 事件 ----------------

@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from veddata import limits, naming, observation, paths, state
+from veddata.tool_report import ToolReport
 
 # ved_fetch 的页面文本缓存：tab id 每次启动浏览器都是新的，不清就会只增不减
 _CACHE_KEEP = 32
@@ -132,20 +133,20 @@ async def ved_screenshot(name: str = "", full_page: bool = True, output_dir: str
         文件路径是 <站点名>_<YYYYMMDD-HHMMSS>.png（给了 name 则是 <name>_<站点名>_<时间戳>.png）。
     """
     if not state._browser:
-        return "Error: no browser session."
+        return ToolReport("Error: no browser session.", ok=False)
 
     try:
         page = await state._browser.get_current_page()
         if page is None:
-            return "Error: no page available."
+            return ToolReport("Error: no page available.", ok=False)
         save_dir = paths.resolve_response_dir(output_dir)
         path = naming.unique_path(save_dir, naming.shot_stem(page.url, name), ".png")
         await page.screenshot(path=str(path), full_page=full_page)
         return f"{state.current_prefix()}\nScreenshot saved: {path}"
     except paths.PathError as exc:
-        return str(exc)
+        return ToolReport(str(exc), ok=False)
     except Exception as e:
-        return f"Screenshot failed: {e}"
+        return ToolReport(f"Screenshot failed: {e}", ok=False)
 
 
 @state.mcp.tool()

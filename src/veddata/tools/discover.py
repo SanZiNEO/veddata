@@ -10,6 +10,7 @@ from veddata.browser import BrowserSession
 from veddata.network_monitor import NetworkMonitor
 from veddata.export import Exporter
 from veddata.requester import exec_request
+from veddata.tool_report import ToolReport
 from veddata.watch_engine import WatchEngine
 
 
@@ -379,7 +380,7 @@ async def ved_peek(url: str, path_contains: str | None = None, method: str | Non
         return f"{state.prefix(tab_id)}\n=== Matched API #{target['id']} ===\n{inspect_text}\n\n=== Field Document ===\n{compact_text}"
 
     except Exception as e:
-        return f"ved_peek failed: {e}"
+        return ToolReport(f"ved_peek failed: {e}", ok=False)
 
 
 @state.mcp.tool()

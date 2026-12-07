@@ -10,6 +10,6 @@ try:
     # 单一真源：安装元数据（来自 pyproject.toml 的 version）
     __version__ = version("veddata")
 except PackageNotFoundError:  # 未安装时（直接从源码运行）
-    __version__ = "1.0.0"
+    __version__ = "0.2.1"
 
 __all__ = ["__version__"]

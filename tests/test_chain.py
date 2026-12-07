@@ -8,6 +8,7 @@ import time
 import pytest
 
 from veddata import observation, state
+from veddata.tool_report import ToolReport
 from veddata.tools import chain as core
 
 
@@ -40,7 +41,14 @@ class FakePool:
         return list(self.records)
 
     def add(self, url: str) -> None:
-        self.records.append({"url": url, "method": "GET"})
+        path = url.split("?", 1)[0]
+        for record in self.records:
+            if record["path"] == path:
+                record["count"] += 1
+                record["response_url"] = url
+                return
+        self.records.append({"id": len(self.records) + 1, "url": url, "path": path,
+                             "count": 1, "method": "GET"})
 
 
 def install_browser(pool: FakePool) -> None:
@@ -103,6 +111,14 @@ def test_wait_ms():
     assert time.time() - started >= 0.15
 
 
+@pytest.mark.parametrize(("wait", "detail"), [({}, "nothing to wait for"),
+                                              ({"element": "button"}, "no page to wait on")])
+def test_wait_that_cannot_execute_is_a_failure(wait, detail):
+    record = asyncio.run(core.run([{"wait": wait}]))
+    assert not record.done and record.stop_index == 1
+    assert not record.results[0].ok and record.results[0].detail == detail
+
+
 def test_failure_stops_and_offers_resume():
     async def caller(name, **kwargs):
         if name == "ved_act":
@@ -127,6 +143,84 @@ def test_on_error_continue_keeps_going():
     assert [r.ok for r in record.results] == [False, True]
 
 
+@pytest.mark.parametrize("on_error", ["stop", "continue"])
+def test_tool_report_failure_is_used_instead_of_page_summary(on_error):
+    async def caller(name, **kwargs):
+        if name == "ved_act":
+            return ToolReport("page facts\nClick failed", detail="Click failed", ok=False)
+        return "ok"
+
+    steps = [{"tool": "ved_act"}, {"tool": "ved_apis"}]
+    record = asyncio.run(core.run(steps, on_error=on_error, caller=caller))
+    assert not record.results[0].ok
+    assert record.results[0].detail == "Click failed"
+    assert "page facts" not in core.render(record)
+    if on_error == "stop":
+        assert not record.done and record.stop_index == 1
+        assert len(record.results) == 1
+    else:
+        assert record.done and record.results[1].ok
+        assert "done, 1 failed" in core.render(record)
+
+
+def test_resume_retries_the_failed_step_with_its_original_number():
+    async def caller(name, **kwargs):
+        if name == "ved_act":
+            return ToolReport("page facts", detail="Click failed", ok=False)
+        return "ok"
+
+    steps = [{"tool": "ved_open"}, {"tool": "ved_act"}, {"tool": "ved_apis"}]
+    record = asyncio.run(core.run(steps, caller=caller))
+    assert record.next_step() == 2
+
+    calls = []
+
+    async def retry(name, **kwargs):
+        calls.append(name)
+        return "ok"
+
+    start = record.next_step() - 1
+    asyncio.run(core.run(steps[start:], caller=retry, resume_of=record, index_offset=start))
+    assert calls == ["ved_act", "ved_apis"]
+    assert [result.index for result in record.results] == [1, 2, 3]
+    assert all(result.ok for result in record.results)
+    assert "3/3 steps (done)" in core.render(record)
+    assert "stopped" not in core.render(record)
+
+
+def test_guarded_tool_reports_refusal_at_its_own_step():
+    observation.mark_dirty("新标签页被打开")
+
+    @observation.guarded
+    async def ved_watch():
+        pytest.fail("An unobserved browser must not run the watch tool")
+
+    steps = [{"tool": "ved_watch"}, {"tool": "ved_act"}]
+    record = asyncio.run(core.run(steps, caller=lambda name: ved_watch))
+    assert record.stop_index == 1 and len(record.results) == 1
+    assert not record.results[0].ok
+    assert "未执行" in record.results[0].detail
+
+
+def test_navigation_failure_stops_before_the_next_tool():
+    import veddata.server  # noqa: F401
+
+    class BrokenPage:
+        async def goto(self, *args, **kwargs):
+            raise RuntimeError("target unreachable")
+
+    class Browser(FakeBrowser):
+        async def get_current_page(self):
+            return BrokenPage()
+
+    state._browser = Browser()
+    steps = [{"tool": "ved_goto", "args": {"url": "http://fixture.test"}}, {"tool": "ved_apis"}]
+    record = asyncio.run(core.run(steps))
+    assert record.stop_index == 1 and len(record.results) == 1
+    assert not record.results[0].ok
+    assert record.results[0].detail == "Failed to navigate: target unreachable"
+
+
 def test_diff_gives_causality_for_page_touching_steps():
     pool = FakePool()
     install_browser(pool)
@@ -142,6 +236,47 @@ def test_diff_gives_causality_for_page_touching_steps():
     diff = record.results[0].diff
     assert diff and "+3 requests" in diff[0]
     assert "joblist ×2" in diff[0] or "joblist" in diff[0]
+
+
+def test_wait_matches_repeated_requests_captured_during_the_previous_action():
+    pool = FakePool()
+    pool.add("https://a.com/api/items.json?page=1")
+    install_browser(pool)
+
+    async def caller(name, **kwargs):
+        pool.add("https://a.com/api/items.json?page=2")
+        return "clicked"
+
+    action = {"tool": "ved_act", "args": {"action": "click", "target": "LoadMore"}}
+    wait = {"wait": {"network": "*items.json?page=2", "timeout": 0.2}}
+    record = asyncio.run(core.run([action, wait, action, wait], caller=caller))
+    assert record.done and len(pool.records) == 1
+    assert [result.ok for result in record.results] == [True, True, True, True]
+    assert [record.results[i].diff for i in (0, 2)] == [["+1 requests: items.json"]] * 2
+    assert all("matched https://a.com/api/items.json?page=2" == record.results[i].detail for i in (1, 3))
+
+
+def test_wait_ms_keeps_the_action_checkpoint_for_a_following_network_wait():
+    pool = FakePool()
+    install_browser(pool)
+
+    async def caller(name, **kwargs):
+        pool.add("https://a.com/api/items.json")
+        return "clicked"
+
+    steps = [{"tool": "ved_act"}, {"wait": {"ms": 1}},
+             {"wait": {"network": "*items.json", "timeout": 0.2}}]
+    record = asyncio.run(core.run(steps, caller=caller))
+    assert record.done and all(result.ok for result in record.results)
+
+
+def test_network_wait_without_an_action_ignores_historical_captures():
+    pool = FakePool()
+    pool.add("https://a.com/api/items.json?page=2")
+    install_browser(pool)
+    record = asyncio.run(core.run([{"wait": {"network": "*items.json*", "timeout": 0.01}}]))
+    assert not record.done and not record.results[0].ok
+    assert "timeout waiting" in record.results[0].detail
 
 
 def test_out_of_band_change_stops_the_chain():

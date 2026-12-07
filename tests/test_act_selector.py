@@ -128,6 +128,7 @@ def test_click_happens_exactly_once():
     page = FakePage()
     out = asyncio.run(act_mod._do_click(page, "css=.x"))
     assert out == "Clicked 'css=.x'"
+    assert out.ok
     assert page._locator.clicked == 1
 
 
@@ -137,6 +138,7 @@ def test_click_failure_reports_error_verbatim():
     out = asyncio.run(act_mod._do_click(page, "css=.x"))
     assert "Execution context was destroyed" in out
     assert "not found" not in out
+    assert not out.ok
 
 
 def test_not_found_lists_nearest_visible_text():
@@ -145,6 +147,7 @@ def test_not_found_lists_nearest_visible_text():
     out = asyncio.run(act_mod._do_click(page, "查看数据"))
     assert "not found" in out
     assert "查看数据报表" in out
+    assert not out.ok
 
 
 def test_not_found_flags_present_but_unclickable_text():

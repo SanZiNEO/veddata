@@ -3,7 +3,7 @@
   "name": "io.github.SanZiNEO/veddata",
   "title": "veddata",
   "description": "MCP server for AI agents: discover a web page's data sources and drive the page to reach them.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "repository": {
     "url": "https://github.com/SanZiNEO/veddata",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "pypi",
       "identifier": "veddata",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

@@ -5,8 +5,7 @@
 1. **别错过**：MCP 每个动作一次模型往返，两次调用之间隔着模型的思考时间，
    期间发生的请求/日志/中间态早就过去了。链把"动作 + 等待 + 取样"在**服务端**
    连续跑完，中间不经过模型。
-2. **给因果**：AI 事后不知道"这个请求是哪个动作触发的"。链里每个动作步骤
-   自动算**差分**（新增请求 / 新增控制台 / DOM 变化），报告直接写清楚。
+2. **给差分**：链按步骤汇总动作期间捕获到的请求，包括重复命中的接口。
 
 步骤形态（三种）
 ----------------
@@ -20,8 +19,7 @@
 - **白名单**：只允许既有工具里的动作/读取类；``ved_close`` / ``ved_chain`` 禁掉。
 - **每步都过同一套门禁**：链不是后门。链自己造成的状态变化在内部视为已知
   （每步后自动建档），但**工具之外**的改动（页面自跳/用户开标签）会让链停下。
-- **撞上人机门**（登录/验证/风控）→ 停在该步，返回 chain_id，用户处理完用
-  ``ved_chain(resume="<id>:<step>")`` 续跑，**不重放**已完成的动作。
+- 步骤失败默认停止。用 ``ved_chain(resume="<id>")`` 从停止的位置继续。
 - 上限：``max_steps``(30) / ``repeat.times``(20) / 单步超时 / 总时长。
 """
 
@@ -35,6 +33,7 @@ import uuid
 from dataclasses import dataclass, field
 
 from veddata import limits, naming, observation, state
+from veddata.tool_report import ToolReport
 
 MODULES = ("veddata.tools.act", "veddata.tools.discover", "veddata.tools.navigate",
            "veddata.tools.observe", "veddata.tools.scan")
@@ -84,6 +83,10 @@ class ChainRun:
     def next_step(self) -> int:
         """续跑起点（1-based）。"""
         return max(1, self.stop_index or (len(self.results) + 1))
+
+    def completion_status(self) -> str:
+        failures = sum(not result.ok for result in self.results)
+        return f"done, {failures} failed" if failures else "done"
 
 
 class ChainError(Exception):
@@ -139,37 +142,38 @@ def label_of(step: dict) -> str:
     return "wait(" + ", ".join(f"{k}={v}" for k, v in list(wait.items())[:2]) + ")"
 
 
-# ---------------- 差分（因果） ----------------
+# ---------------- 捕获差分 ----------------
 
-def _snapshot() -> dict:
-    """当前"该看到的东西"的计数：请求数 + 控制台条数（拿不到就是 None）。"""
+def _capture_counts(tab_id: str = "") -> dict[int, int]:
     pool = state.get_pool()
+    records = pool.get_by_tab(tab_id) if pool else []
+    return {record["id"]: record["count"] for record in records if record["method"] != "-"}
+
+
+def _capture_changes(before: dict[int, int], tab_id: str) -> list[tuple[str, int]]:
+    pool = state.get_pool()
+    records = pool.get_by_tab(tab_id) if pool and tab_id else []
+    changes = []
+    for record in records:
+        if record["method"] == "-":
+            continue
+        added = record["count"] - before.get(record["id"], 0)
+        if added > 0:
+            changes.append((record.get("response_url") or record["url"], added))
+    return changes
+
+
+def _diff(before: dict[int, int]) -> list[str]:
     tab_id = state._browser.current_tab_id() if state._browser else ""
-    return {
-        "tab_id": tab_id,
-        "requests": len(pool.get_by_tab(tab_id)) if pool and tab_id else 0,
-        "pool": pool,
-    }
-
-
-def _diff(before: dict, after: dict) -> list[str]:
-    """算这步动作造成的因果：新增了哪些请求。"""
-    lines: list[str] = []
-    pool = after.get("pool")
-    tab_id = after.get("tab_id") or ""
-    fresh = after.get("requests", 0) - before.get("requests", 0)
-    if fresh > 0 and pool is not None:
-        try:
-            records = pool.get_by_tab(tab_id)[before.get("requests", 0):]
-        except Exception:
-            records = []
-        grouped: dict[str, int] = {}
-        for record in records:
-            path = naming.endpoint_name(record.get("url", ""), fallback="request")
-            grouped[path] = grouped.get(path, 0) + 1
-        detail = ", ".join(f"{name} ×{count}" if count > 1 else name for name, count in list(grouped.items())[:4])
-        lines.append(f"+{fresh} requests: {limits.clip(detail, 120)}")
-    return lines
+    changes = _capture_changes(before, tab_id)
+    if not changes:
+        return []
+    grouped: dict[str, int] = {}
+    for url, count in changes:
+        path = naming.endpoint_name(url, fallback="request")
+        grouped[path] = grouped.get(path, 0) + count
+    detail = ", ".join(f"{name} ×{count}" if count > 1 else name for name, count in list(grouped.items())[:4])
+    return [f"+{sum(grouped.values())} requests: {limits.clip(detail, 120)}"]
 
 
 # ---------------- 工具解析 ----------------
@@ -187,51 +191,47 @@ def _resolve(name: str):
 
 # ---------------- 等待 ----------------
 
-async def _wait(step: dict, started_at: float) -> str:
-    """执行一个 wait 步骤，返回人类可读的结果。"""
+async def _wait(step: dict, action_before: dict[int, int] | None) -> ToolReport:
     wait = step.get("wait") or {}
     timeout = float(wait.get("timeout", 10.0))
 
     if "ms" in wait:
         await asyncio.sleep(min(float(wait["ms"]), 60_000) / 1000)
-        return f"slept {wait['ms']}ms"
+        return ToolReport(f"slept {wait['ms']}ms")
 
     if "network" in wait:
         pattern = str(wait["network"])
-        pool = state.get_pool()
         tab_id = state._browser.current_tab_id() if state._browser else ""
-        baseline = len(pool.get_by_tab(tab_id)) if pool and tab_id else 0
+        baseline = _capture_counts(tab_id) if action_before is None else action_before
         deadline = time.time() + timeout
         while time.time() < deadline:
-            records = pool.get_by_tab(tab_id) if pool and tab_id else []
-            for record in records[baseline:]:
-                if fnmatch.fnmatch(record.get("url", ""), pattern) or pattern in record.get("url", ""):
-                    return f"matched {limits.clip(record.get('url', ''), 80)}"
+            for url, _ in _capture_changes(baseline, tab_id):
+                if fnmatch.fnmatch(url, pattern) or pattern in url:
+                    return ToolReport(f"matched {limits.clip(url, 80)}")
             await asyncio.sleep(0.1)
-        return f"timeout waiting for {pattern}"
+        return ToolReport(f"timeout waiting for {pattern}", ok=False)
 
     if "network_idle" in wait:
         quiet = float(wait["network_idle"]) / 1000
-        pool = state.get_pool()
         tab_id = state._browser.current_tab_id() if state._browser else ""
-        last_count = len(pool.get_by_tab(tab_id)) if pool and tab_id else 0
+        previous = _capture_counts(tab_id)
         last_change = time.time()
         deadline = time.time() + timeout
         while time.time() < deadline:
             await asyncio.sleep(0.1)
-            count = len(pool.get_by_tab(tab_id)) if pool and tab_id else 0
-            if count != last_count:
-                last_count, last_change = count, time.time()
+            current = _capture_counts(tab_id)
+            if current != previous:
+                previous, last_change = current, time.time()
             elif time.time() - last_change >= quiet:
-                return f"network idle for {int(quiet * 1000)}ms"
-        return "timeout waiting for network idle"
+                return ToolReport(f"network idle for {int(quiet * 1000)}ms")
+        return ToolReport("timeout waiting for network idle", ok=False)
 
     if "element" in wait:
         selector = str(wait["element"])
         want = str(wait.get("state", "visible"))
         page = await state._browser.get_current_page() if state._browser else None
         if page is None:
-            return "no page to wait on"
+            return ToolReport("no page to wait on", ok=False)
         deadline = time.time() + timeout
         while time.time() < deadline:
             try:
@@ -240,11 +240,11 @@ async def _wait(step: dict, started_at: float) -> str:
             except Exception:
                 count, visible = 0, False
             if (want == "visible" and visible) or (want == "hidden" and not visible):
-                return f"element {selector} is {want}"
+                return ToolReport(f"element {selector} is {want}")
             await asyncio.sleep(0.15)
-        return f"timeout waiting for {selector} to be {want}"
+        return ToolReport(f"timeout waiting for {selector} to be {want}", ok=False)
 
-    return "nothing to wait for"
+    return ToolReport("nothing to wait for", ok=False)
 
 
 # ---------------- 执行 ----------------
@@ -263,8 +263,14 @@ async def run(steps: list, *, on_error: str = "stop", step_delay_ms: int = 0,
     if len(flat) + base > max_steps:
         raise ChainError(f"too many steps: {len(flat) + base} > {max_steps}")
 
+    run_record.done = False
+    run_record.stop_reason = ""
+    if index_offset is not None:
+        run_record.results = [result for result in run_record.results if result.index <= base]
+
     call = caller or _resolve
     started = time.time()
+    previous_action_counts = None
 
     for offset, step in enumerate(flat):
         index = base + offset + 1
@@ -284,14 +290,17 @@ async def run(steps: list, *, on_error: str = "stop", step_delay_ms: int = 0,
         label = label_of(step)
         try:
             if "wait" in step:
-                detail = await asyncio.wait_for(_wait(step, step_started), timeout=STEP_TIMEOUT + 10)
-                result = StepResult(index, label, not detail.startswith("timeout"), detail)
+                wait_report = await asyncio.wait_for(_wait(step, previous_action_counts), timeout=STEP_TIMEOUT + 10)
+                if "network" in step["wait"] and "ms" not in step["wait"]:
+                    previous_action_counts = None
+                result = StepResult(index, label, wait_report.ok, wait_report.detail)
             else:
                 name = step["tool"]
                 if step_delay_ms:
                     jitter = random.randint(0, max(1, step_delay_ms // 2))
                     await asyncio.sleep((step_delay_ms + jitter) / 1000)
-                before = _snapshot() if name in PAGE_TOUCHING else None
+                before = _capture_counts() if name in PAGE_TOUCHING else None
+                previous_action_counts = before
                 # caller 语义：返回"可调用的工具"（默认 _resolve）；注入的假 caller 也可以直接返回结果
                 resolved = call(name)
                 value = resolved(**step["args"]) if callable(resolved) else resolved
@@ -303,11 +312,12 @@ async def run(steps: list, *, on_error: str = "stop", step_delay_ms: int = 0,
                         value = value()
                     else:
                         break
-                output = value
-                text = output if isinstance(output, str) else str(output)
-                diff = _diff(before, _snapshot()) if before is not None else []
-                result = StepResult(index, label, True, limits.clip(text.splitlines()[0] if text else "", 120), diff=diff)
-                if name in PAGE_TOUCHING and state._browser is not None:
+                ok, text = (value.ok, value.detail) if isinstance(value, ToolReport) else (True, str(value))
+                diff = _diff(before) if before is not None else []
+                detail = limits.clip((text.splitlines() or [""])[0], 120)
+                result = StepResult(index, label, ok, detail, diff=diff)
+                if (name in PAGE_TOUCHING and state._browser is not None
+                        and (result.ok or not observation.ledger().stale)):
                     observation.observe()          # 链自己造成的变化 → 内部视为已知
                     page = await state._browser.get_current_page()
                     tab_id = state._browser.current_tab_id()
@@ -315,6 +325,7 @@ async def run(steps: list, *, on_error: str = "stop", step_delay_ms: int = 0,
                         from veddata import gate
                         block = await gate.detect_async(page, tab_id)
                         if block is not None and block.hard:
+                            result.ms = int((time.time() - step_started) * 1000)
                             run_record.results.append(result)
                             run_record.stop_reason = "需要人工：" + (block.evidence[0] if block.evidence else block.kind)
                             run_record.stop_index = index + 1
@@ -339,13 +350,14 @@ async def run(steps: list, *, on_error: str = "stop", step_delay_ms: int = 0,
 # ---------------- 报告 ----------------
 
 def render(run_record: ChainRun) -> str:
+    status = run_record.completion_status() if run_record.done else f"stopped at step {run_record.stop_index}"
     lines = [f"chain {run_record.id}: {len(run_record.results)}/{len(expand(run_record.steps))} steps"
-             + (" (done)" if run_record.done else f" (stopped at step {run_record.stop_index})")]
+             f" ({status})"]
     for item in run_record.results:
         mark = "ok  " if item.ok else "FAIL"
         lines.append(f"  {item.index:>2}. {mark} {item.label}  {item.ms}ms  {item.detail}")
         for line in item.diff:
-            lines.append(f"          ↳ {line}")            # 因果：这步动作触发了什么
+            lines.append(f"          ↳ {line}")
     if run_record.stop_reason:
         lines.append(f"  stopped at step {run_record.stop_index}: {run_record.stop_reason}")
     return limits.truncate_text("\n".join(lines), hint="细节留在服务端：ved_apis / ved_inspect / ved_watch(collect)")
@@ -366,7 +378,7 @@ def list_runs() -> str:
         return "No chains yet."
     lines = []
     for run_id, item in _runs.items():
-        state_text = "done" if item.done else f"stopped@{item.stop_index}"
+        state_text = item.completion_status() if item.done else f"stopped@{item.stop_index}"
         lines.append(f"  {run_id}  {len(item.results)} steps  {state_text}"
                      + (f"  {item.stop_reason}" if item.stop_reason else ""))
     return "Chains:\n" + "\n".join(lines)

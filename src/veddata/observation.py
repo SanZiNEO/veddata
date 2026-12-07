@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import time
 
+from veddata.tool_report import ToolReport
+
 STATE_NOT_OBSERVED = "STATE_NOT_OBSERVED"
 STATE_STALE = "STATE_STALE"
 
@@ -186,7 +188,7 @@ def guarded(fn):
         try:
             require(fn.__name__)
         except StatePolicyError as exc:
-            return remediate(exc, force_capable)
+            return ToolReport(remediate(exc, force_capable), ok=False)
         return await fn(*args, **kwargs)
 
     return wrapper

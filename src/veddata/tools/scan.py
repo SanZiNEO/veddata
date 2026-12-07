@@ -7,6 +7,7 @@ from veddata import limits, observation, state
 from veddata.browser import BrowserSession
 from veddata.network_monitor import NetworkMonitor
 from veddata.dom import snapshot_tree
+from veddata.tool_report import ToolReport
 
 
 @state.mcp.tool()
@@ -169,4 +170,4 @@ async def _scan_dom_with_url(url: str, keyword: str, offset: int = 0, limit: int
         lines.append(footer)
         return limits.truncate_text("\n".join(lines))
     except Exception as e:
-        return f"ved_scan failed: {e}"
+        return ToolReport(f"ved_scan failed: {e}", ok=False)

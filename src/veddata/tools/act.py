@@ -4,6 +4,7 @@ import asyncio
 import difflib
 
 from veddata import gate, observation, state
+from veddata.tool_report import ToolReport
 
 
 def _is_selector(target: str) -> bool:
@@ -52,7 +53,7 @@ async def _resolve_locator(page, text, kinds):
     return None
 
 
-async def _not_found(page, verb: str, target: str) -> str:
+async def _not_found(page, verb: str, target: str) -> ToolReport:
     """未命中时陈述事实：目标是否存在于 DOM、最接近的可见文本是什么。
 
     这样调用方不用再去翻 DOM 树猜是哪个字写错了。
@@ -88,43 +89,43 @@ async def _not_found(page, verb: str, target: str) -> str:
     close = difflib.get_close_matches(target, (data or {}).get("texts") or [], n=5, cutoff=0.3)
     if close:
         parts.append(f"最接近的可见文本: {close}")
-    return " ".join(parts)
+    return ToolReport(" ".join(parts), ok=False)
 
 
-async def _do_input(page, value, target):
+async def _do_input(page, value, target) -> ToolReport:
     locator = await _resolve_locator(page, target, "input,textarea")
     if locator is None:
         return await _not_found(page, "Input", target)
     try:
         await locator.fill(value)
     except Exception as e:
-        return f"Input '{target}' failed: {e}"
+        return ToolReport(f"Input '{target}' failed: {e}", ok=False)
     await page.keyboard.press("Enter")
-    return f"Input '{value}' into '{target}'"
+    return ToolReport(f"Input '{value}' into '{target}'")
 
 
-async def _do_scroll(page, value):
+async def _do_scroll(page, value) -> ToolReport:
     if value in (None, "bottom"):
         await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        return "Scrolled to bottom"
+        return ToolReport("Scrolled to bottom")
     elif value == "top":
         await page.evaluate("window.scrollTo(0, 0)")
-        return "Scrolled to top"
+        return ToolReport("Scrolled to top")
     elif value == "down":
         await page.evaluate("window.scrollBy(0, window.innerHeight)")
-        return "Scrolled down one viewport"
+        return ToolReport("Scrolled down one viewport")
     elif value == "up":
         await page.evaluate("window.scrollBy(0, -window.innerHeight)")
-        return "Scrolled up one viewport"
+        return ToolReport("Scrolled up one viewport")
     elif value and value.lstrip("-").isdigit():
         px = int(value)
         await page.evaluate(f"window.scrollBy(0, {px})")
-        return f"Scrolled {'down' if px >= 0 else 'up'} {abs(px)}px"
+        return ToolReport(f"Scrolled {'down' if px >= 0 else 'up'} {abs(px)}px")
     else:
-        return f"Unsupported scroll value: '{value}'"
+        return ToolReport(f"Unsupported scroll value: '{value}'", ok=False)
 
 
-async def _do_click(page, target):
+async def _do_click(page, target) -> ToolReport:
     locator = await _resolve_locator(page, target, "a,button,span")
     if locator is None:
         return await _not_found(page, "Click", target)
@@ -133,18 +134,18 @@ async def _do_click(page, target):
     except Exception as e:
         # 点击可能已经派发出去（例如随后的导航把执行上下文销毁了）——
         # 如实报错误原文，不要笼统说成"未命中"
-        return f"Click '{target}' failed: {e}"
-    return f"Clicked '{target}'"
+        return ToolReport(f"Click '{target}' failed: {e}", ok=False)
+    return ToolReport(f"Clicked '{target}'")
 
 
-async def _do_select(page, value, target):
+async def _do_select(page, value, target) -> ToolReport:
     locator = await _resolve_locator(page, target, "a,button,div")
     if locator is None:
         return await _not_found(page, "Select trigger", target)
     try:
         await locator.click(timeout=3000)
     except Exception as e:
-        return f"Select trigger '{target}' failed: {e}"
+        return ToolReport(f"Select trigger '{target}' failed: {e}", ok=False)
     await asyncio.sleep(0.3)
     opt = await _resolve_locator(page, value, "a,li,span,option")
     if opt is None:
@@ -152,8 +153,8 @@ async def _do_select(page, value, target):
     try:
         await opt.click(timeout=3000)
     except Exception as e:
-        return f"Option '{value}' failed: {e}"
-    return f"Selected '{value}' in '{target}'"
+        return ToolReport(f"Option '{value}' failed: {e}", ok=False)
+    return ToolReport(f"Selected '{value}' in '{target}'")
 
 
 def _list_new_apis(before: list, pool) -> list[dict]:
@@ -161,7 +162,7 @@ def _list_new_apis(before: list, pool) -> list[dict]:
     return [r for r in pool.api_records if (r["method"], r["path"]) not in before_paths]
 
 
-async def _do_action(page, pool, step):
+async def _do_action(page, pool, step) -> ToolReport:
     a = step
     action = a.get("action", "")
     value = a.get("value")
@@ -180,7 +181,12 @@ async def _do_action(page, pool, step):
     elif action == "select":
         desc = await _do_select(page, value, target)
     else:
-        return f"  [{action}] Unsupported action: {action} → +0 new APIs"
+        detail = f"Unsupported action: {action}"
+        return ToolReport(
+            f"  [{action}] {detail} → +0 new APIs",
+            detail=detail,
+            ok=False,
+        )
 
     await page.wait_for_timeout(1500)
     new_apis = _list_new_apis(before, pool) if pool else []
@@ -189,7 +195,7 @@ async def _do_action(page, pool, step):
         lines.append(f"    {api['method'].ljust(6)} {api['path']}")
     if len(new_apis) > 6:
         lines.append(f"    ... and {len(new_apis) - 6} more")
-    return "\n".join(lines)
+    return desc.with_text("\n".join(lines))
 
 
 @state.mcp.tool()
@@ -232,31 +238,40 @@ async def ved_act(
         Status with new API counts and paths per step.
     """
     if not state._browser:
-        return "Error: no browser session."
+        return ToolReport("Error: no browser session.", ok=False)
 
     page = await state._browser.get_current_page()
     if page is None:
-        return "Error: no page available."
+        return ToolReport("Error: no page available.", ok=False)
     tab_id = state._browser.current_tab_id()
     pool = state.get_pool()
 
     if actions:
         report_lines = [f"{state.prefix(tab_id)}", f"Action chain ({len(actions)} steps):\n"]
-        for step in actions:
-            report_lines.append(await _do_action(page, pool, step))
-        return await _finish(page, tab_id, "\n".join(report_lines))
+        first_failure = None
+        for index, step in enumerate(actions, start=1):
+            result = await _do_action(page, pool, step)
+            report_lines.append(result)
+            if first_failure is None and not result.ok:
+                first_failure = f"step {index} failed: {result.detail}"
+        report = ToolReport(
+            "\n".join(report_lines),
+            detail=first_failure or f"{len(actions)} actions succeeded",
+            ok=first_failure is None,
+        )
+        return await _finish(page, tab_id, report)
 
     step = {"action": action}
     if value is not None:
         step["value"] = value
     if target is not None:
         step["target"] = target
-    report_lines = [state.prefix(tab_id), ""]
-    report_lines.append(await _do_action(page, pool, step))
-    return await _finish(page, tab_id, "\n".join(report_lines))
+    prefix = state.prefix(tab_id)
+    result = await _do_action(page, pool, step)
+    return await _finish(page, tab_id, result.with_text(f"{prefix}\n\n{result}"))
 
 
-async def _finish(page, tab_id: str, report: str) -> str:
+async def _finish(page, tab_id: str, report: ToolReport) -> ToolReport:
     """动作收尾：先看有没有撞上人机门，再把状态账本推到当前版本。
 
     撞上人机门（登录 / 验证 / 风控）**不重试、不等待** —— 把话说明白交给用户，
@@ -265,7 +280,7 @@ async def _finish(page, tab_id: str, report: str) -> str:
     block = await gate.detect_async(page, tab_id)
     observation.observe()            # 我们自己发起的动作：返回的就是最新状态
     if block is not None and block.hard:
-        return gate.format_gate(block, state.prefix(tab_id))
+        return report.with_text(gate.format_gate(block, state.prefix(tab_id)))
     if block is not None:
-        return f"{gate.format_gate(block, state.prefix(tab_id))}\n\n{report}"
+        return report.with_text(f"{gate.format_gate(block, state.prefix(tab_id))}\n\n{report}")
     return report

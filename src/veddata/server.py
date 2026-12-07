@@ -1,4 +1,4 @@
-"""veddata（斥候）MCP Server v1.0 — Entry point with 29 tools."""
+"""veddata（斥候）MCP Server entry point."""
 
 import argparse
 import sys
@@ -34,7 +34,7 @@ RECOMMENDED WORKFLOW:
 state.mcp = mcp
 
 # 每个工具返回前顺手带上"下载事实"（有下载才加，没有就不加）——
-# 在这里包一层，避免在 29 个工具里各写一遍。
+# 在这里包一层，避免每个工具各写一遍。
 _original_tool = mcp.tool
 
 
